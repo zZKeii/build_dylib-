@@ -1,0 +1,213 @@
+# dylib-builder-workflow-v1
+name: Build Dylib (Remote API)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique build job identifier"
+        required: true
+        type: string
+      encrypted:
+        description: "Whether .payload/payload.bin is AES-256-CBC encrypted"
+        required: false
+        default: "true"
+        type: string
+      sdk_target:
+        description: "Target SDK: iphoneos, macosx, iphonesimulator, or auto"
+        required: false
+        default: "iphoneos"
+        type: string
+      arch_flags:
+        description: "Space-separated archs (e.g. arm64 or arm64 x86_64)"
+        required: false
+        default: "arm64"
+        type: string
+      make_cmd:
+        description: "Custom make command to run inside work_subdir"
+        required: false
+        default: "make clean && make"
+        type: string
+      work_subdir:
+        description: "Subdirectory relative to extracted source root"
+        required: false
+        default: "."
+        type: string
+      artifact_glob:
+        description: "Glob pattern for collecting built dylibs"
+        required: false
+        default: "**/*.dylib"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - name: Checkout payload
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Decrypt and extract source
+        env:
+          ENCRYPTED: ${{ inputs.encrypted }}
+          DYLIB_BUILD_KEY: ${{ secrets.DYLIB_BUILD_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/src" "$RUNNER_TEMP/out_bundle/dylibs"
+          if [ ! -f ".payload/payload.bin" ]; then
+            echo "ERROR: Missing .payload/payload.bin in checkout!" >&2
+            exit 1
+          fi
+          if [ "$ENCRYPTED" = "true" ]; then
+            if [ -z "${DYLIB_BUILD_KEY:-}" ]; then
+              echo "ERROR: DYLIB_BUILD_KEY secret is empty or missing!" >&2
+              exit 1
+            fi
+            /usr/bin/python3 - <<'PY'
+          import hashlib, hmac, os, sys
+          bundle = os.environ["DYLIB_BUILD_KEY"].strip()
+          parts = bundle.split(":")
+          if len(parts) != 3:
+              sys.exit("ERROR: Invalid DYLIB_BUILD_KEY format")
+          hex_key, hex_iv, hex_mac = parts
+          key = bytes.fromhex(hex_key)
+          iv = bytes.fromhex(hex_iv)
+          with open(".payload/payload.bin", "rb") as f:
+              ct = f.read()
+          calc_mac = hmac.new(key, iv + ct, hashlib.sha256).hexdigest()
+          if not hmac.compare_digest(calc_mac, hex_mac):
+              sys.exit("ERROR: HMAC verification failed for encrypted payload!")
+          print("HMAC-SHA256 verified OK.")
+          PY
+            HEX_KEY="${DYLIB_BUILD_KEY%%:*}"
+            REST="${DYLIB_BUILD_KEY#*:}"
+            HEX_IV="${REST%%:*}"
+            /usr/bin/openssl enc -d -aes-256-cbc -K "$HEX_KEY" -iv "$HEX_IV" -in ".payload/payload.bin" -out "$RUNNER_TEMP/payload.tar.gz"
+          else
+            cp ".payload/payload.bin" "$RUNNER_TEMP/payload.tar.gz"
+          fi
+          tar -xzf "$RUNNER_TEMP/payload.tar.gz" -C "$RUNNER_TEMP/src"
+          rm -rf ".payload" "$RUNNER_TEMP/payload.tar.gz"
+          echo "Source extracted successfully."
+
+      - name: Configure Xcode SDK and run custom make
+        env:
+          SDK_TARGET: ${{ inputs.sdk_target }}
+          ARCH_FLAGS: ${{ inputs.arch_flags }}
+          MAKE_CMD: ${{ inputs.make_cmd }}
+          WORK_SUBDIR: ${{ inputs.work_subdir }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="$RUNNER_TEMP/out_bundle/build_output.log"
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)"
+          SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)"
+          MAC_SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+          export IOS_SDK SIM_SDK MAC_SDK ARCH_FLAGS
+
+          case "$SDK_TARGET" in
+            iphoneos)
+              export SDKROOT="$IOS_SDK"
+              ;;
+            iphonesimulator)
+              export SDKROOT="$SIM_SDK"
+              ;;
+            macosx)
+              export SDKROOT="$MAC_SDK"
+              ;;
+            auto|"")
+              ;;
+            *)
+              echo "WARN: Unknown sdk_target '$SDK_TARGET', leaving SDKROOT unset."
+              ;;
+          esac
+
+          {
+            echo "=== macOS Runner Build Environment ==="
+            date -u +"UTC: %Y-%m-%dT%H:%M:%SZ"
+            sw_vers || true
+            xcodebuild -version || true
+            clang --version | head -n 2 || true
+            echo "SDK_TARGET=$SDK_TARGET"
+            echo "SDKROOT=${SDKROOT:-<auto>}"
+            echo "ARCH_FLAGS=${ARCH_FLAGS:-<default>}"
+            echo "WORK_SUBDIR=${WORK_SUBDIR:-.}"
+            echo "MAKE_CMD=$MAKE_CMD"
+            echo "======================================"
+          } | tee "$LOG_FILE"
+
+          TARGET_DIR="$RUNNER_TEMP/src/${WORK_SUBDIR:-.}"
+          if [ ! -d "$TARGET_DIR" ]; then
+            echo "ERROR: work_subdir '$WORK_SUBDIR' does not exist!" | tee -a "$LOG_FILE"
+            exit 1
+          fi
+
+          cd "$TARGET_DIR"
+          set +e
+          bash -o pipefail -c "$MAKE_CMD" 2>&1 | tee -a "$LOG_FILE"
+          MAKE_STATUS=${PIPESTATUS[0]}
+          set -e
+          echo "=== MAKE EXIT CODE: $MAKE_STATUS ===" | tee -a "$LOG_FILE"
+          exit "$MAKE_STATUS"
+
+      - name: Collect .dylib binaries
+        if: always()
+        env:
+          ARTIFACT_GLOB: ${{ inputs.artifact_glob }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="$RUNNER_TEMP/out_bundle/build_output.log"
+          touch "$LOG_FILE"
+          /usr/bin/python3 - <<'PY'
+          import os, pathlib, shutil, subprocess
+
+          src_root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "src"
+          out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "out_bundle" / "dylibs"
+          log_file = pathlib.Path(os.environ["RUNNER_TEMP"]) / "out_bundle" / "build_output.log"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          pattern = os.environ.get("ARTIFACT_GLOB", "**/*.dylib").strip() or "**/*.dylib"
+
+          matches = [p for p in src_root.glob(pattern) if p.is_file()]
+          used_names = set()
+          lines = ["", "=== Collected .dylib Artifacts ==="]
+          if not matches:
+              lines.append(f"No files matched pattern: {pattern}")
+          for p in sorted(matches):
+              name = p.name
+              if name in used_names:
+                  stem = p.stem
+                  suffix = p.suffix
+                  idx = 2
+                  while f"{stem}_{idx}{suffix}" in used_names:
+                      idx += 1
+                  name = f"{stem}_{idx}{suffix}"
+              used_names.add(name)
+              dest = out_dir / name
+              shutil.copy2(p, dest)
+              size_b = dest.stat().st_size
+              info = ""
+              try:
+                  res = subprocess.run(["lipo", "-info", str(dest)], capture_output=True, text=True, timeout=10)
+                  info = (res.stdout or res.stderr).strip()
+              except Exception:
+                  pass
+              rel = p.relative_to(src_root)
+              lines.append(f"- {name} (from {rel}, {size_b} bytes) | {info}")
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(log_file, "a", encoding="utf-8") as f:
+              f.write(summary)
+          PY
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dylib-bundle-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/out_bundle/
+          retention-days: 1
+          if-no-files-found: warn
