@@ -10,11 +10,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build VSProBypass.dylib
-        run: make
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_15.4.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun swiftc --version
+
+      - name: Build libLottie4_arm64.a
+        run: python3 scripts/build_static.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VSProBypass
-          path: VSProBypass.dylib
+          name: Lottie4Static
+          path: libLottie4_arm64.a
